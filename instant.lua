@@ -232,11 +232,7 @@ fishToggleRef = Tab:Toggle({
         fishEnabled = v
         if v then
             digEnabled = false
-            if digToggleRef then pcall(function() digToggleRef:Set(false) end) end
             task.spawn(fishLoop)
-            WindUI:Notify({Title="Fish",Content="Started — pastikan di dekat air!",Duration=3,Icon="fish"})
-        else
-            WindUI:Notify({Title="Fish",Content="Stopped | Total: "..S.fishCount,Duration=2,Icon="circle-stop"})
         end
     end,
 })
@@ -250,11 +246,7 @@ digToggleRef = Tab:Toggle({
         digEnabled = v
         if v then
             fishEnabled = false
-            if fishToggleRef then pcall(function() fishToggleRef:Set(false) end) end
             task.spawn(digLoop)
-            WindUI:Notify({Title="Dig",Content="Started",Duration=2,Icon="pickaxe"})
-        else
-            WindUI:Notify({Title="Dig",Content="Stopped | Total: "..S.digCount,Duration=2,Icon="circle-stop"})
         end
     end,
 })
