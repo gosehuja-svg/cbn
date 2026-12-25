@@ -1,4 +1,7 @@
-local STATE = STATE
+local STATE = STATE or {
+    alive = function() return true end,
+    onCleanup = function() end,
+}
 
 local genv = getgenv()
 genv.__ifd = genv.__ifd or { fishCount = 0, digCount = 0 }
