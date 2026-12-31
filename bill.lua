@@ -337,6 +337,14 @@ status.Center = true
 status.Outline = true
 status.Visible = false
 
+-- Small line at the bottom: shows the ESP is running and why nothing is drawn
+local diag = track(newDraw("Text"))
+diag.Size = 14
+diag.Center = true
+diag.Outline = true
+diag.Visible = false
+local diagUntil = os.clock() + 15
+
 local WHITE = Color3.new(1, 1, 1)
 local CYAN = Color3.fromRGB(0, 255, 255)
 local ORANGE = Color3.new(1, 0.7, 0)
@@ -727,6 +735,7 @@ local function applyScale()
     lastVpY = vpY
     local k = math.clamp(vpY / 900, 0.55, 1.3)
     status.Size = math.floor(math.clamp(vpY * 0.036, 14, 34))
+    diag.Size = math.floor(math.clamp(vpY * 0.022, 11, 18))
     for _, c in pDots do c.Radius = math.max(4, math.floor(7 * k + 0.5)) end
     for _, c in pktHits do c.Radius = math.max(8, math.floor(16 * k + 0.5)); c.Thickness = if k < 0.8 then 3 else 4 end
     scratchC.Radius = math.max(8, math.floor(16 * k + 0.5))
@@ -735,25 +744,36 @@ local function applyScale()
     for _, c in restC do c.Radius = math.max(4, math.floor(8 * k + 0.5)) end
 end
 
+local diagReason, diagQuiet = "", false
 local function update()
-
+    diagReason, diagQuiet = "", false
     local bl = workspace:FindFirstChild("BilliardLocal")
-    local cue = bl and bl:FindFirstChild("BilliardCue")
-    if not cue or cue.Transparency >= 1 then return end
+    -- Not at a table: say so only during the first seconds
+    if not bl then diagReason, diagQuiet = "menunggu: belum main billiard", true return end
+    local cue = bl:FindFirstChild("BilliardCue")
+    local gLine, gGhost = bl:FindFirstChild("Line"), bl:FindFirstChild("Ghost")
+    local gameGuide = gGhost ~= nil and gGhost:IsA("BasePart") and gGhost.Transparency < 1
+    local cueShown = cue ~= nil and cue:IsA("BasePart") and cue.Transparency < 1
+    if not cueShown and not gameGuide then diagReason, diagQuiet = "menunggu giliran (stik tidak terlihat)", true return end
 
-    local model = activeTable(cue)
-    if not model then return end
+    -- Table nearest to the cue, the game's ghost ball, or the player
+    local anchor = if cueShown then cue elseif gameGuide then gGhost else nil
+    local model = anchor and activeTable(anchor)
+    if not model then
+        local ch = Players.LocalPlayer.Character
+        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+        model = hrp and activeTable(hrp)
+    end
+    if not model then diagReason = "meja tidak ketemu" return end
     local tcf, balls = readTable(model)
-    if not tcf then return end
+    if not tcf then diagReason = "meja " .. model.Name .. " tidak terbaca" return end
 
     local cueBall
     for _, b in balls do if b.n == 0 then cueBall = b break end end
-    if not cueBall then return end
+    if not cueBall then diagReason = "bola putih tidak ada di meja (" .. #balls .. " bola)" return end
 
     -- Exact aim comes from the game's own guide parts; the cue mesh is offset by a degree or two
     local dx, dz
-    local gLine, gGhost = bl:FindFirstChild("Line"), bl:FindFirstChild("Ghost")
-    local gameGuide = gGhost ~= nil and gGhost.Transparency < 1
     if gLine and gLine.Transparency < 1 and gLine.Size.Z > 0.02 then
         local v = tcf:VectorToObjectSpace(gLine.CFrame.LookVector)
         dx, dz = v.X, v.Z
@@ -763,13 +783,19 @@ local function update()
     elseif lastAim[model] and type(lastAim[model].angle) == "number" then
         -- Opponent's turn: the exact angle the server relays (same one the shot uses)
         dx, dz = math.cos(lastAim[model].angle), math.sin(lastAim[model].angle)
+    elseif not cueShown then
+        diagReason = "arah bidikan belum terbaca"
+        return
     else
         local tip = tcf:PointToObjectSpace(cue.CFrame:PointToWorldSpace(CUE_TIP))
         local butt = tcf:PointToObjectSpace(cue.CFrame:PointToWorldSpace(CUE_BUTT))
         dx, dz = tip.X - butt.X, tip.Z - butt.Z
         local toBallX, toBallZ = cueBall.x - tip.X, cueBall.z - tip.Z
         local mm = math.sqrt(dx*dx + dz*dz)
-        if mm < 1e-4 or math.abs(toBallX * dz - toBallZ * dx) / mm > 0.2 then return end
+        if mm < 1e-4 or math.abs(toBallX * dz - toBallZ * dx) / mm > 0.2 then
+            diagReason = "stik tidak mengarah ke bola putih"
+            return
+        end
     end
     local m = math.sqrt(dx*dx + dz*dz)
     if m < 1e-4 then return end
@@ -1092,7 +1118,8 @@ local function update()
     status.Visible = true
 end
 
-local lastErrAt = -100
+local lastErrAt, lastErr = -100, ""
+local RENDER_NAME = (if hasDrawing then "Drawing" else "GUI") .. (if IS_MOBILE then ", mobile" else "")
 local conn = RunService.RenderStepped:Connect(function()
     Camera = workspace.CurrentCamera
     hideAll()
@@ -1100,9 +1127,28 @@ local conn = RunService.RenderStepped:Connect(function()
     if STATE.alive() then
         applyScale()
         local ok, err = pcall(update)
-        if not ok and os.clock() - lastErrAt > 5 then
-            lastErrAt = os.clock()
-            warn("[BilliardESP] " .. tostring(err))
+        if not ok then
+            lastErr = tostring(err)
+            if os.clock() - lastErrAt > 5 then
+                lastErrAt = os.clock()
+                warn("[BilliardESP] " .. lastErr)
+            end
+        end
+        -- Diagnostic line: always for the first 15 s, afterwards only while something is wrong
+        local msg, col
+        if not ok then
+            msg, col = "Billiard ESP ERROR: " .. string.sub(lastErr, 1, 140), Color3.fromRGB(255, 80, 80)
+        elseif diagReason ~= "" and (os.clock() < diagUntil or not diagQuiet) then
+            msg, col = "Billiard ESP aktif - " .. diagReason, Color3.fromRGB(200, 200, 200)
+        elseif os.clock() < diagUntil then
+            msg, col = "Billiard ESP aktif (" .. RENDER_NAME .. ")", Color3.fromRGB(120, 255, 120)
+        end
+        if msg then
+            local vp = Camera.ViewportSize
+            diag.Text = msg
+            diag.Color = col
+            diag.Position = Vector2.new(vp.X / 2, vp.Y * 0.90)
+            diag.Visible = true
         end
     end
     flushAll()
@@ -1118,4 +1164,10 @@ end
 genv.__bespCleanup = cleanup
 STATE.onCleanup(cleanup)
 
-print("[BilliardESP] loaded (" .. (if hasDrawing then "Drawing" else "GUI") .. (if IS_MOBILE then ", mobile" else "") .. ")")
+print("[BilliardESP] loaded (" .. RENDER_NAME .. ")")
+-- Native Roblox notification: visible on every device even if drawing fails
+pcall(function()
+    game:GetService("StarterGui"):SetCore("SendNotification", {
+        Title = "Billiard ESP", Text = "Aktif (" .. RENDER_NAME .. ")", Duration = 5,
+    })
+end)
