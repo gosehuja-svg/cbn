@@ -4,6 +4,7 @@ local STATE = STATE or {
 }
 
 local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
 
 local BallRadius = 0.135
 local HalfX = 3.7
@@ -95,7 +96,7 @@ local function pocketOnSegment(px, pz, dx, dz, maxT)
     local best, bestT, bestMiss = nil, math.huge, nil
     for _, p in Pockets do
         local cr = if p.corner then CAPTURE.corner else CAPTURE.side
-        local t = math.clamp((p.x - px) * dx + (p.z - pz) * dz, 0, maxT)
+        local t = math.clamp((p.x - px) * dx + (p.z - pz) * dz, 0, math.max(maxT, 0))
         local miss = math.sqrt((px + dx*t - p.x)^2 + (pz + dz*t - p.z)^2)
         if t > 0 and miss < cr and t < bestT then best = p; bestT = t; bestMiss = miss end
     end
@@ -108,6 +109,7 @@ end
 
 -- Measured from recorded shots: cushion keeps 0.76 of the normal and 0.92 of the tangential velocity
 local CUSHION_N, CUSHION_T = 0.76, 0.92
+local RollDecel, Drag = 0.95, 0.16   -- BilliardConfig; confirmed: rolling loses 0.95 + 0.16*v per second
 
 -- Ball path: straight segments, cushion bounces, stops at pocket or at another ball
 local function simPath(balls, sx, sz, dx, dz, maxB, skip)
@@ -144,7 +146,7 @@ end
 local objs = {}
 local function track(o) table.insert(objs, o) return o end
 
-local MAX_L = 32
+local MAX_L = 64
 -- Shadows are created first so they render underneath the coloured lines
 local dShadow = {}
 for i = 1, MAX_L do
@@ -197,6 +199,17 @@ ghostC.Filled = false
 ghostC.Color = Color3.fromRGB(0, 255, 255)
 ghostC.Visible = false
 
+-- Where each moved ball comes to rest (simulation mode)
+local restC = {}
+for i = 1, 16 do
+    local c = track(Drawing.new("Circle"))
+    c.Radius = 8
+    c.Thickness = 2
+    c.Filled = false
+    c.Visible = false
+    restC[i] = c
+end
+
 local status = track(Drawing.new("Text"))
 status.Size = 34
 status.Center = true
@@ -218,6 +231,7 @@ local FOLLOW = 2 / 7           -- rolling cue ball keeps 2/7 of the normal speed
 local SLIDE_DECEL = 5.5        -- how fast that drift builds up (studs/s^2)
 local CUE_IMPACT_SPEED = 6     -- shot power is unknown before the shot; assume a medium hit
 local MAX_BOUNCES = 1          -- the ball usually stops before a second cushion
+local STRAIGHT_LINES = true    -- keep every line straight along the game's white guide (no bend)
 
 local Camera = workspace.CurrentCamera
 local function w2s(pos)
@@ -274,6 +288,27 @@ local function trimPath(path, d)
     return {path[#path]}
 end
 
+-- Read one of the game's white guide lines (a thin Part whose length runs along its Z axis).
+-- Returns the direction from (fromX, fromZ) to the line's far end and the distance to that end,
+-- so our line can continue exactly where and how the game's line goes.
+local function guideLine(tcf, part, fromX, fromZ)
+    if not part or not part:IsA("BasePart") or part.Transparency >= 1 or part.Size.Z < 0.02 then return nil end
+    local c = part.CFrame
+    local h = c.LookVector * (part.Size.Z / 2)
+    local a = tcf:PointToObjectSpace(c.Position - h)
+    local b = tcf:PointToObjectSpace(c.Position + h)
+    if (a.X - fromX)^2 + (a.Z - fromZ)^2 > (b.X - fromX)^2 + (b.Z - fromZ)^2 then a, b = b, a end
+    local dx, dz = b.X - fromX, b.Z - fromZ
+    local L = math.sqrt(dx*dx + dz*dz)
+    if L < 1e-3 then return nil end
+    return dx / L, dz / L, L
+end
+
+-- Accept the game's direction only if it is close to ours (guards against reading the wrong part)
+local function closeTo(ax, az, bx, bz, maxDeg)
+    return ax * bx + az * bz >= math.cos(math.rad(maxDeg))
+end
+
 local function markAt(tcf, circle, pt)
     local sp, on = w2s(bWorld(tcf, pt.x, pt.z))
     if on then circle.Position = sp; circle.Visible = true end
@@ -313,6 +348,253 @@ local function activeTable(cue)
     return best
 end
 
+-- The server relays every player's aim (exact angle, power, spin) and the result of every shot
+-- through each table's BilliardEvent. The aim is what the shot will really use; the cue mesh is off
+-- by a degree or two. Shots are kept so the path model can be checked against real results.
+local lastAim, lastState = {}, {}
+local shots = getgenv().__bespShots or {}
+getgenv().__bespShots = shots
+local evConns = {}
+local function hookTable(m)
+    local ev = m:FindFirstChild("BilliardEvent")
+    if not ev then return end
+    table.insert(evConns, ev.OnClientEvent:Connect(function(kind, a, ...)
+        if kind == "Aim" and type(a) == "table" then
+            lastAim[m] = a
+        elseif kind == "State" and type(a) == "table" then
+            lastState[m] = a
+            if a.phase ~= "Aiming" then lastAim[m] = nil end
+        elseif kind == "Shot" or (type(a) == "table" and a.frames ~= nil) then
+            local aim = lastAim[m]
+            lastAim[m] = nil
+            if #shots >= 60 then table.remove(shots, 1) end
+            table.insert(shots, {t = os.clock(), table = m.Name, kind = kind, data = a, aim = aim, pred = getgenv().__bespPred})
+        end
+    end))
+end
+do
+    local billiard = workspace:FindFirstChild("Billiard")
+    if billiard then
+        for _, m in billiard:GetChildren() do hookTable(m) end
+        table.insert(evConns, billiard.ChildAdded:Connect(hookTable))
+    end
+end
+getgenv().__bespAim = lastAim
+
+-- Full shot simulation, matched against ~60 real shots recorded from the server (it sends the
+-- frame-by-frame result of every shot): speed = 0.6 + 16.4 * power^1.3 (x1.4 on the break),
+-- rolling loses 0.95 + 0.16*v per second, balls collide at their exact contact time with
+-- restitution 0.95, cushions keep 0.76 of the normal and 0.92 of the along-rail speed. Rails stop
+-- 0.3 short of each corner and 0.21 short of each side pocket; their rounded ends (jaws) bend balls
+-- into the pocket. Pockets capture at 0.19 (corner) / 0.18 (side). Follow/draw: at the first hit
+-- the cue ball gains 0.6 * spinY * e^(-0.6 t) * its incoming speed, along the original cue line. Shots without side spin
+-- land within millimetres of the real result.
+local SIM_DT = 1 / 480
+local SIM_MAX_T = 9
+local BALL_E = 0.95
+local CORNER_MOUTH, SIDE_MOUTH = 0.3, 0.21
+local XRAIL_END, ZRAIL_END = HalfZ - CORNER_MOUTH, HalfX - CORNER_MOUTH
+local CAP_CORNER, CAP_SIDE = 0.19, 0.18
+local LIP_PULL = 9
+local FOLLOW_DRAW, SPIN_DECAY = 0.6, 0.6
+local POWER_MIN, POWER_RANGE, POWER_EXP, BREAK_BOOST = 0.6, 16.4, 1.3, 1.4
+
+local Jaws = {}
+for _, sx in {1, -1} do
+    for _, sz in {1, -1} do
+        table.insert(Jaws, {x = sx * HalfX, z = sz * XRAIL_END})
+        table.insert(Jaws, {x = sx * ZRAIL_END, z = sz * HalfZ})
+        table.insert(Jaws, {x = sx * SIDE_MOUTH, z = sz * HalfZ})
+    end
+end
+
+local function shotSpeed(power, isBreak)
+    local v = POWER_MIN + POWER_RANGE * power ^ POWER_EXP
+    if isBreak then v *= BREAK_BOOST end
+    return v
+end
+
+-- balls: {{n, x, z}}; returns per-ball vertex paths, pocket per ball, and the first ball the cue hits
+local function simulateShot(balls, vx0, vz0, spinY)
+    spinY = spinY or 0
+    local N = #balls
+    local X, Z, VX, VZ, alive, path, pocket = {}, {}, {}, {}, {}, {}, {}
+    local cueI
+    for i, b in balls do
+        X[i], Z[i], VX[i], VZ[i] = b.x, b.z, 0, 0
+        alive[i] = true
+        path[i] = {{x = b.x, z = b.z}}
+        if b.n == 0 then cueI = i end
+    end
+    if not cueI then return nil end
+    VX[cueI], VZ[cueI] = vx0, vz0
+    local firstHit, R2, Rr = nil, 4 * BallRadius * BallRadius, BallRadius * BallRadius
+    local xr, zr = HalfX - BallRadius, HalfZ - BallRadius
+    local function mark(i) table.insert(path[i], {x = X[i], z = Z[i]}) end
+    local t = 0
+    while t < SIM_MAX_T do
+        local moving = {}
+        for i = 1, N do
+            if alive[i] and (VX[i] ~= 0 or VZ[i] ~= 0) then
+                local v = math.sqrt(VX[i]*VX[i] + VZ[i]*VZ[i])
+                local nv = v - (RollDecel + Drag * v) * SIM_DT
+                if nv <= 0.02 then
+                    VX[i], VZ[i] = 0, 0
+                    mark(i)
+                else
+                    VX[i] *= nv / v; VZ[i] *= nv / v
+                    table.insert(moving, i)
+                end
+            end
+        end
+        if #moving == 0 then break end
+        local rem = SIM_DT
+        for _ = 1, 12 do
+            local bestT, bi, bj, bJaw = rem, nil, nil, nil
+            for _, i in moving do
+                local xi, zi, vxi, vzi = X[i], Z[i], VX[i], VZ[i]
+                for j = 1, N do
+                    if j ~= i and alive[j] then
+                        local jMoving = VX[j] ~= 0 or VZ[j] ~= 0
+                        if not (jMoving and j < i) then
+                            local px, pz = X[j] - xi, Z[j] - zi
+                            local rvx, rvz = VX[j] - vxi, VZ[j] - vzi
+                            local B = px * rvx + pz * rvz
+                            if B < 0 then
+                                local C = px*px + pz*pz - R2
+                                if C < -2 * B * bestT then
+                                    local A = rvx*rvx + rvz*rvz
+                                    local disc = B*B - A*C
+                                    if disc >= 0 then
+                                        local tt = if C < 0 then 0 else (-B - math.sqrt(disc)) / A
+                                        if tt <= bestT then bestT, bi, bj, bJaw = tt, i, j, nil end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                -- rounded rail ends at the pocket mouths
+                for _, jw in Jaws do
+                    local px, pz = jw.x - xi, jw.z - zi
+                    local B = -(px * vxi + pz * vzi)
+                    if B < 0 then
+                        local C = px*px + pz*pz - Rr
+                        if C < -2 * B * bestT then
+                            local A = vxi*vxi + vzi*vzi
+                            local disc = B*B - A*C
+                            if disc >= 0 then
+                                local tt = if C < 0 then 0 else (-B - math.sqrt(disc)) / A
+                                if tt <= bestT then bestT, bi, bj, bJaw = tt, i, nil, jw end
+                            end
+                        end
+                    end
+                end
+            end
+            for _, i in moving do X[i] += VX[i] * bestT; Z[i] += VZ[i] * bestT end
+            rem -= bestT
+            if not bi then break end
+            if bJaw then
+                local nx, nz = X[bi] - bJaw.x, Z[bi] - bJaw.z
+                local d = math.sqrt(nx*nx + nz*nz)
+                nx, nz = nx / d, nz / d
+                local vn = VX[bi] * nx + VZ[bi] * nz
+                if vn < 0 then
+                    local tx, tz = -nz, nx
+                    local vt = (VX[bi] * tx + VZ[bi] * tz) * CUSHION_T
+                    vn = -vn * CUSHION_N
+                    VX[bi], VZ[bi] = vn * nx + vt * tx, vn * nz + vt * tz
+                    mark(bi)
+                end
+            else
+                local nx, nz = X[bj] - X[bi], Z[bj] - Z[bi]
+                local d = math.sqrt(nx*nx + nz*nz)
+                nx, nz = nx / d, nz / d
+                local rv = (VX[bi] - VX[bj]) * nx + (VZ[bi] - VZ[bj]) * nz
+                if rv > 0 then
+                    local cueK = if bi == cueI then bi elseif bj == cueI then bj else nil
+                    local inX, inZ = 0, 0
+                    if cueK then inX, inZ = VX[cueK], VZ[cueK] end
+                    local J = (1 + BALL_E) / 2 * rv
+                    VX[bi] -= J * nx; VZ[bi] -= J * nz
+                    VX[bj] += J * nx; VZ[bj] += J * nz
+                    if cueK and not firstHit then
+                        firstHit = balls[if cueK == bi then bj else bi].n
+                        -- the push acts along the original cue direction, even after a cushion
+                        local k = FOLLOW_DRAW * spinY * math.exp(-SPIN_DECAY * (t + SIM_DT - rem))
+                            * math.sqrt(inX*inX + inZ*inZ) / math.sqrt(vx0*vx0 + vz0*vz0)
+                        VX[cueK] += k * vx0; VZ[cueK] += k * vz0
+                    end
+                    mark(bi); mark(bj)
+                    local jWasStill = true
+                    for _, k in moving do if k == bj then jWasStill = false end end
+                    if jWasStill then table.insert(moving, bj) end
+                end
+            end
+            if rem <= 1e-12 then break end
+        end
+        for _, i in moving do
+            if alive[i] then
+                local x, z = X[i], Z[i]
+                local captured
+                for pi, p in Pockets do
+                    local cr = if p.corner then CAP_CORNER else CAP_SIDE
+                    local ddx, ddz = p.x - x, p.z - z
+                    local dd2 = ddx*ddx + ddz*ddz
+                    if dd2 < cr * cr then captured = pi break end
+                    local hr = if p.corner then 0.205 else 0.235
+                    if dd2 < hr * hr and dd2 > 1e-12 then
+                        local dd = math.sqrt(dd2)
+                        VX[i] += ddx / dd * LIP_PULL * SIM_DT
+                        VZ[i] += ddz / dd * LIP_PULL * SIM_DT
+                    end
+                end
+                if captured then
+                    alive[i] = false
+                    pocket[i] = Pockets[captured]
+                    table.insert(path[i], {x = x, z = z, pocket = Pockets[captured], miss = 0})
+                    VX[i], VZ[i] = 0, 0
+                else
+                    if math.abs(z) <= XRAIL_END and (x > xr and VX[i] > 0 or x < -xr and VX[i] < 0) then
+                        local w = if x > 0 then xr else -xr
+                        table.insert(path[i], {x = w, z = z - VZ[i] * (x - w) / VX[i]})
+                        X[i] = 2 * w - x
+                        VX[i] = -VX[i] * CUSHION_N; VZ[i] *= CUSHION_T
+                    end
+                    x, z = X[i], Z[i]
+                    local ax = math.abs(x)
+                    if ax >= SIDE_MOUTH and ax <= ZRAIL_END and (z > zr and VZ[i] > 0 or z < -zr and VZ[i] < 0) then
+                        local w = if z > 0 then zr else -zr
+                        table.insert(path[i], {x = x - VX[i] * (z - w) / VZ[i], z = w})
+                        Z[i] = 2 * w - z
+                        VZ[i] = -VZ[i] * CUSHION_N; VX[i] *= CUSHION_T
+                    end
+                    -- escaped past the mouth without being captured: treat as pocketed nearby
+                    if math.abs(X[i]) > HalfX + 0.2 or math.abs(Z[i]) > HalfZ + 0.2 then
+                        local best, bd
+                        for _, p in Pockets do
+                            local d2 = (p.x - X[i])^2 + (p.z - Z[i])^2
+                            if not bd or d2 < bd then best, bd = p, d2 end
+                        end
+                        alive[i] = false
+                        pocket[i] = best
+                        table.insert(path[i], {x = X[i], z = Z[i], pocket = best, miss = 0})
+                        VX[i], VZ[i] = 0, 0
+                    end
+                end
+            end
+        end
+        t += SIM_DT
+    end
+    for i = 1, N do
+        if alive[i] and (VX[i] ~= 0 or VZ[i] ~= 0) then mark(i) end
+    end
+    return {path = path, pocket = pocket, firstHit = firstHit, cueI = cueI, balls = balls}
+end
+
+getgenv().__bespSimFn = simulateShot
+local simCache = {key = nil, res = nil}
+
 local conn = RunService.RenderStepped:Connect(function()
     if not STATE.alive() then hideAll() return end
     Camera = workspace.CurrentCamera
@@ -342,6 +624,9 @@ local conn = RunService.RenderStepped:Connect(function()
     elseif gGhost and gGhost.Transparency < 1 then
         local g = tcf:PointToObjectSpace(gGhost.Position)
         dx, dz = g.X - cueBall.x, g.Z - cueBall.z
+    elseif lastAim[model] and type(lastAim[model].angle) == "number" then
+        -- Opponent's turn: the exact angle the server relays (same one the shot uses)
+        dx, dz = math.cos(lastAim[model].angle), math.sin(lastAim[model].angle)
     else
         local tip = tcf:PointToObjectSpace(cue.CFrame:PointToWorldSpace(CUE_TIP))
         local butt = tcf:PointToObjectSpace(cue.CFrame:PointToWorldSpace(CUE_BUTT))
@@ -353,6 +638,145 @@ local conn = RunService.RenderStepped:Connect(function()
     local m = math.sqrt(dx*dx + dz*dz)
     if m < 1e-4 then return end
     dx, dz = dx / m, dz / m
+
+    -- Power: on your own turn from the power bar, on the opponent's turn from the server's aim relay
+    local power, spinX, spinY, elev = 0, 0, 0, 0
+    if gameGuide then
+        local gui = Players.LocalPlayer:FindFirstChild("PlayerGui")
+        local ctr = gui and gui:FindFirstChild("BilliardGui")
+        ctr = ctr and ctr:FindFirstChild("Controls")
+        local fill = ctr and ctr:FindFirstChild("Power")
+        fill = fill and fill:FindFirstChild("Track")
+        fill = fill and fill:FindFirstChild("Fill")
+        if fill then power = math.clamp((fill.Position.Y.Scale - 0.02) / 0.88, 0, 1) end
+        local dot = ctr and ctr:FindFirstChild("Spin")
+        dot = dot and dot:FindFirstChild("Dot")
+        if dot then
+            -- setSpin: Dot = (0.5 + a1/2, 0.5 - a2/2), spin = a / 0.85
+            spinX = (dot.Position.X.Scale - 0.5) * 2 / 0.85
+            spinY = (0.5 - dot.Position.Y.Scale) * 2 / 0.85
+        end
+    elseif lastAim[model] then
+        local a = lastAim[model]
+        power = tonumber(a.pull) or 0
+        spinX, spinY = tonumber(a.spinX) or 0, tonumber(a.spinY) or 0
+        elev = tonumber(a.elevation) or 0
+    end
+
+    if getgenv().__bespForcePower then power = getgenv().__bespForcePower end
+    if power >= 0.03 then
+        -- Simulation mode: the whole shot as the server will play it
+        local text, textCol
+        local st = lastState[model]
+        local simBalls = balls
+        if st and st.phase == "Aiming" and type(st.balls) == "table" and #st.balls > 0 then
+            simBalls = {}
+            for _, b in st.balls do
+                if type(b) == "table" and tonumber(b[1]) then
+                    table.insert(simBalls, {n = b[1], x = b[2], z = b[3]})
+                end
+            end
+        end
+        local isBreak = st ~= nil and st.breakShot == true
+        local v0 = shotSpeed(power, isBreak)
+        local key = string.format("%.5f %.5f %.4f %.3f %s %d %.3f %.3f", dx, dz, power, spinY, tostring(isBreak), #simBalls, cueBall.x, cueBall.z)
+        local res
+        if simCache.key == key then res = simCache.res else
+            res = simulateShot(simBalls, dx * v0, dz * v0, spinY)
+            simCache.key, simCache.res = key, res
+            getgenv().__bespSim = res
+        end
+        if not res then return end
+
+        -- Skip the parts the game's own white guide already shows
+        local objSkip, deflSkip = 0, 0
+        if gameGuide and res.firstHit then
+            local hitB
+            for _, b in simBalls do if b.n == res.firstHit then hitB = b end end
+            if hitB then
+                local _, _, gL = guideLine(tcf, bl:FindFirstChild("Object"), hitB.x, hitB.z)
+                objSkip = gL or 0
+            end
+        end
+
+        local pocketed, scratch, ri = {}, false, 0
+        for i, b in res.balls do
+            local p = res.path[i]
+            if #p >= 2 then
+                local isCue = i == res.cueI
+                local col = if isCue then BLUE elseif b.n == res.firstHit then ORANGE else CHAIN_COLS[2]
+                local drawP = p
+                if isCue then
+                    -- cue -> first contact in cyan (or left to the game's white line), the rest in blue
+                    if res.firstHit and #p >= 3 then
+                        if gameGuide then
+                            local ghost = p[2]
+                            local rest = {}
+                            for k = 2, #p do table.insert(rest, p[k]) end
+                            local _, _, gL = guideLine(tcf, bl:FindFirstChild("Deflect"), ghost.x, ghost.z)
+                            deflSkip = gL or 0
+                            drawP = if deflSkip > 0 then trimPath(rest, deflSkip) else rest
+                        else
+                            seg(tcf, p[1], p[2], CYAN, 3)
+                            markAt(tcf, ghostC, p[2])
+                            drawP = {}
+                            for k = 2, #p do table.insert(drawP, p[k]) end
+                        end
+                    elseif not res.firstHit then
+                        col = CYAN
+                        if gameGuide then
+                            local g = tcf:PointToObjectSpace(gGhost.Position)
+                            local shown = (g.X - p[1].x) * dx + (g.Z - p[1].z) * dz
+                            drawP = trimPath(p, math.max(shown, 0))
+                        end
+                    end
+                elseif b.n == res.firstHit and objSkip > 0 then
+                    drawP = trimPath(p, objSkip)
+                end
+                local e = drawPath(tcf, drawP, col, if isCue then RED else GREEN, if isCue then 2 else 3)
+                if res.pocket[i] then
+                    if isCue then
+                        scratch = true
+                        markAt(tcf, scratchC, res.pocket[i])
+                    else
+                        table.insert(pocketed, b.n)
+                        if #pocketed <= #pktHits then
+                            pktHits[#pocketed].Color = GREEN
+                            markAt(tcf, pktHits[#pocketed], res.pocket[i])
+                        end
+                    end
+                else
+                    ri += 1
+                    local rc = restC[ri]
+                    if rc then
+                        rc.Color = if isCue then WHITE else col
+                        markAt(tcf, rc, e)
+                    end
+                end
+            end
+        end
+
+        if not res.firstHit then
+            text, textCol = "Tidak kena bola", WHITE
+        elseif #pocketed > 0 then
+            table.sort(pocketed)
+            text, textCol = "Bola " .. table.concat(pocketed, ", ") .. " MASUK", GREEN
+        else
+            text, textCol = "Bola " .. res.firstHit .. " tidak masuk", ORANGE
+        end
+        if scratch then text, textCol = text .. "  |  AWAS SCRATCH", RED end
+        text ..= string.format("  [power %d%%]", math.floor(power * 100 + 0.5))
+        if math.abs(spinY) > 0.03 then text ..= string.format("  [spin %s %d%%]", if spinY > 0 then "follow" else "draw", math.floor(math.abs(spinY) * 100 + 0.5)) end
+        if math.abs(spinX) > 0.03 or elev > 0.01 then text ..= "  (spin samping/elevasi: jalur cue perkiraan)" end
+
+        for i, pk in Pockets do markAt(tcf, pDots[i], pk) end
+        local vp = Camera.ViewportSize
+        status.Position = Vector2.new(vp.X / 2, vp.Y * 0.2)
+        status.Text = text
+        status.Color = textCol
+        status.Visible = true
+        return
+    end
 
     local hit, tB = castBalls(balls, cueBall.x, cueBall.z, dx, dz, {[0] = true})
     local tW = wallDist(cueBall.x, cueBall.z, dx, dz)
@@ -375,10 +799,19 @@ local conn = RunService.RenderStepped:Connect(function()
         -- Length of the game's own Object guide line (BilliardController.updateGuide)
         local objSkip = if trimGuide then c0 * 0.9 + 0.35 else 0
 
-        -- Measured: the object ball leaves ~2.5 deg further from the cue's tangent than the line of centres
+        -- Measured: the object ball leaves ~2.5 deg further from the cue's tangent than the line of centres.
+        -- While the game's own white guide is shown, follow it exactly so our line continues it straight.
         local cutDeg = math.deg(math.acos(math.clamp(cut, -1, 1)))
-        local th = math.rad(THROW_DEG) * math.min(1, cutDeg / 15)
+        local th = if trimGuide then 0 else math.rad(THROW_DEG) * math.min(1, cutDeg / 15)
         local tox, toz = ox * math.cos(th) - tx * math.sin(th), oz * math.cos(th) - tz * math.sin(th)
+
+        -- Best source: the game's own white Object line. Continue from its far end, along it.
+        if trimGuide then
+            local gx, gz, gL = guideLine(tcf, bl:FindFirstChild("Object"), hit.x, hit.z)
+            if gx and closeTo(gx, gz, ox, oz, 15) then
+                tox, toz, objSkip = gx, gz, gL
+            end
+        end
 
         local text, textCol
         local skip = {[0] = true, [hit.n] = true}
@@ -435,17 +868,34 @@ local conn = RunService.RenderStepped:Connect(function()
         text, textCol = text2, col2
         local ox, oz, tx, tz, rm, c0 = g.ox, g.oz, g.tx, g.tz, g.rm, g.c0
         local cueSkip = if gameGuide then (1 - c0) * 0.6 + 0.15 else 0
+        -- Best source: the game's own white Deflect line. Continue from its far end, along it.
+        if gameGuide then
+            local gx, gz, gL = guideLine(tcf, bl:FindFirstChild("Deflect"), ghost.x, ghost.z)
+            if gx and (rm <= 1e-4 or closeTo(gx, gz, tx, tz, 25)) then
+                tx, tz, cueSkip = gx, gz, gL
+                if rm <= 1e-4 then rm = 1 end
+            end
+        end
 
         -- Cue ball after impact: starts along the tangent, then its roll pulls it forward (2/7 rule)
         local V = CUE_IMPACT_SPEED
-        local dv = FOLLOW * c0 * V
+        -- Straight lines only (user preference): no 2/7 roll bend, the cue ball keeps the tangent
+        local dv = if STRAIGHT_LINES then 0 else FOLLOW * c0 * V
         local T = dv / SLIDE_DECEL
         local cuePts = {{x = ghost.x, z = ghost.z}}
-        local lx, lz = ghost.x, ghost.z
-        for i = 1, 8 do
+        -- Run straight along the game's white deflect line (the tangent) to its end, then start bending,
+        -- so our line continues it instead of starting off to one side
+        local bx, bz = ghost.x, ghost.z
+        if cueSkip > 0 and rm > 1e-4 then
+            local L = math.min(cueSkip, (wallDist(ghost.x, ghost.z, tx, tz)))
+            bx, bz = ghost.x + tx * L, ghost.z + tz * L
+            table.insert(cuePts, {x = bx, z = bz})
+        end
+        local lx, lz = bx, bz
+        for i = 1, (if T > 0 then 8 else 0) do
             local t = T * i / 8
-            local px = ghost.x + tx * rm * V * t + ox * 0.5 * SLIDE_DECEL * t * t
-            local pz = ghost.z + tz * rm * V * t + oz * 0.5 * SLIDE_DECEL * t * t
+            local px = bx + tx * rm * V * t + ox * 0.5 * SLIDE_DECEL * t * t
+            local pz = bz + tz * rm * V * t + oz * 0.5 * SLIDE_DECEL * t * t
             if math.abs(px) > HalfX - BallRadius or math.abs(pz) > HalfZ - BallRadius then break end
             table.insert(cuePts, {x = px, z = pz})
             lx, lz = px, pz
@@ -494,13 +944,14 @@ local conn = RunService.RenderStepped:Connect(function()
 
     local vp = Camera.ViewportSize
     status.Position = Vector2.new(vp.X / 2, vp.Y * 0.2)
-    status.Text = text
+    status.Text = text .. (if gameGuide then "  (tarik power: jalur persis)" else "")
     status.Color = textCol
     status.Visible = true
 end)
 
 STATE.onCleanup(function()
     conn:Disconnect()
+    for _, c in evConns do c:Disconnect() end
     for _, o in objs do pcall(function() o:Remove() end) end
 end)
 
